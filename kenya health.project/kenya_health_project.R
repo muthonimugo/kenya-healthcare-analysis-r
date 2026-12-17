@@ -170,7 +170,7 @@ vd|>
             excl_missing=round(100*died/with_outcome,1),
             incl_missing=round(100*died/visits,1))
 #patients with malaria diagnosis that were admitted
-vd|>
+malaria_table<-vd|>
   filter(diagnosis_code%in%c("B50.9","B50.0"))|>
   summarise(malaria=n(),with_outcome=sum(!is.na(outcome)),
             admitted=sum(outcome=="Admitted",na.rm=TRUE),
@@ -296,5 +296,44 @@ bar_of_visits_by_facility<-vd|>
                                                                       x="Facility",Y="Visits" )
   
 bar_of_visits_by_facility
+#bar chart of the outcome percentages for each facility level
+bar_of_outcome_pct<-vd|>
+  mutate(outcome=ifelse(is.na(outcome),"Missing",outcome))|>
+  count(facility_id,outcome)|>group_by(facility_id)|>
+  mutate(pct=100*n/sum(n))|>ggplot(aes(factor(facility_id),pct,fill=outcome))+geom_col()+labs(tittle="outcomes by facility level",x="level",y="% of visits")
+bar_of_outcome_pct
+#Is malaria RDT positivity different between clinically diagnosed malaria and other visits?
+rdt <- labs[labs[["test"]] == "Malaria RDT", ]
+rdt$pos <- rdt[["result"]] == "Positive"
+visits_dx <- visits[
+  !is.na(visits[["diagnosis_code"]]) &
+    visits[["diagnosis_code"]] != "see comment",
+]
+visits_dx$malaria_dx <-
+  visits_dx[["diagnosis_code"]] %in% c("B50.0", "B50.9")
+
+# Join visit diagnoses to RDT results using visit_id
+dat <- merge(
+  visits_dx,
+  rdt[, c("visit_id", "pos")],
+  by = "visit_id"
+)
+malaria_table <- table(
+  diagnosis = factor(
+    dat[["malaria_dx"]],
+    levels = c(TRUE, FALSE),
+    labels = c("B50.0/B50.9", "Other diagnoses")
+  ),
+  RDT = factor(
+    dat[["pos"]],
+    levels = c(FALSE, TRUE),
+    labels = c("Negative", "Positive")
+  )
+)
 
 
+prop.test(
+  x = malaria_table[, "Positive"],
+  n = rowSums(malaria_table)
+)$p.value
+#conclusion fail to reject the null hypothesis; there isn’t sufficient evidence that RDT positivity differs between the groups.
