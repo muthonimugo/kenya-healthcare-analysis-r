@@ -1,0 +1,163 @@
+---
+title: "Four visits"
+subtitle: "Who gets them, who doesn't, and what it means for Kenya's expectant mothers"
+lang: en-GB
+format:
+  html:
+    toc: false
+    embed-resources: true
+    theme: cosmo
+echo: false
+warning: false
+---
+
+```{r}
+library(tidyverse)
+res <- readRDS("outputs/results.rds")
+
+overall_pct <- round(res$overall * 100)
+cq <- res$cov_q
+lowest  <- cq |> slice_min(anc4plus, n = 1)
+highest <- cq |> slice_max(anc4plus, n = 1)
+low_pct  <- round(lowest$anc4plus * 100)
+high_pct <- round(highest$anc4plus * 100)
+gap <- high_pct - low_pct
+
+top <- res$or_df |>
+  filter(!str_detect(label,"wealth"))|>
+  mutate(strength = abs(log(or))) |>
+  slice_max(strength, n = 1)
+top_times <- round(if_else(top$or >= 1, top$or, 1 / top$or), 1)
+top_dir   <- if_else(top$or >= 1, "more likely", "less likely")
+
+low_counties <- res$re |> filter(low5) |> pull(county)
+icc_pct <- round(res$icc * 100)
+```
+
+Pregnancy lasts nine months. Health guidelines ask that a mother see a nurse
+at least four times along the way. It sounds like a small request, but those
+visits are where a blood pressure reading catches trouble early, where a
+simple test finds anaemia, and where a worried mother finally gets to ask her
+questions.
+
+We looked at **`r format(res$n, big.mark = ",")` women in
+`r res$n_county` counties** and counted how many made it to four visits. Out
+of every 100, **`r overall_pct`** did. The other **`r 100 - overall_pct`** did
+not.
+
+This is the story of who those women are.
+
+::: {.callout-note}
+## In short
+- **`r overall_pct` in 100** expectant mothers complete four visits.
+- Household wealth splits the country by **`r gap` percentage points**.
+- Beyond money, **`r top$label`** makes the sharpest difference.
+- Place matters, but less than home life does. A handful of counties are falling behind.
+:::
+
+## Money opens the clinic door
+
+Think of Kenya's households as five equal groups, from the poorest (1) to the
+richest (5). Each bar below is one group, and its height is the share of
+mothers who reached four visits. The thin line on top is our margin of doubt.
+The true figure most likely sits somewhere along it.
+
+```{r}
+#| fig-height: 4
+ggplot(cq, aes(factor(wealth_quintile), anc4plus)) +
+  geom_col(fill = "#2c7fb8", width = 0.7) +
+  geom_errorbar(aes(ymin = ci_l, ymax = ci_u), width = 0.15) +
+  geom_text(aes(label = paste0(round(anc4plus * 100), "%")),
+            vjust = -1.2, fontface = "bold") +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1.05)) +
+  labs(x = "Household wealth group (1 = poorest, 5 = richest)",
+       y = "Mothers with 4+ visits") +
+  theme_minimal(base_size = 14)
+```
+
+In the group that fares worst, **`r low_pct` in 100** mothers get there. In
+the group that fares best, **`r high_pct` in 100** do. They share a country,
+the same nurses and the same four visits, yet a gap of **`r gap` points**
+separates them.
+
+## Money is only part of it
+
+Wealth rarely travels alone. It comes with years of schooling, with insurance,
+with the distance to the nearest clinic, and with the number of children a
+mother is already raising. So we set wealth aside for a moment and compared
+mothers who are alike in every way but one.
+
+Each dot below is one of those differences. A dot to the **right** of the
+dashed line means mothers with that trait are *more likely* to reach four
+visits (blue). A dot to the **left** means *less likely* (orange). If the
+line through a dot touches the dashed one, we cannot rule out plain luck.
+
+```{r}
+#| fig-height: 4.5
+res$or_df |>
+  mutate(label = fct_reorder(label, or),
+         direction = if_else(or >= 1, "More likely", "Less likely")) |>
+  ggplot(aes(or, label, colour = direction)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_pointrange(aes(xmin = lo, xmax = hi), linewidth = 0.8) +
+  scale_x_log10(breaks = c(0.5, 1, 2, 3, 5)) +
+  scale_colour_manual(values = c("More likely" = "#2c7fb8",
+                                 "Less likely" = "#d95f0e"), name = NULL) +
+  labs(x = "How much more or less likely to have 4+ visits (1 = no difference)",
+       y = NULL) +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "top")
+```
+
+One difference towers over the rest: **`r top$label`**. Mothers in that
+position are about **`r top_times` times `r top_dir`** to reach four visits.
+Unlike a family's income, some of these barriers are things a programme can
+reach.
+
+## Where you live counts, but less
+
+Only about **`r icc_pct` in 100** of the differences between mothers trace
+back to the county they live in. Most of what separates one mother from
+another happens inside homes and families, not across county lines.
+
+A few counties still lag. The chart shows the ten furthest behind. The
+further left a dot sits, the lower a mother's chances are there compared with
+a typical county, even after we account for wealth and everything above.
+
+```{r}
+#| fig-height: 4
+res$re |>
+  slice_min(shift, n = 10) |>
+  mutate(county = fct_reorder(county, -shift)) |>
+  ggplot(aes(shift, county)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_segment(aes(x = 0, xend = shift, yend = county), colour = "grey70") +
+  geom_point(size = 3, colour = "#d95f0e") +
+  labs(x = "Further left = further below a typical county", y = NULL) +
+  theme_minimal(base_size = 14)
+```
+
+The five at the very bottom are **`r paste(low_counties, collapse = ", ")`**.
+Mothers there are being missed, and not because of their household
+circumstances alone.
+
+## A small push, a real difference
+
+Here is an illustration, not a finding. Suppose a programme doubled the odds
+for a group of mothers where **70 in 100** now reach four visits. That figure
+would climb to about **82 in 100**. It means 12 more mothers in every hundred
+walking out of the clinic with the care they came for.
+
+## Where to begin
+
+1. **Start with the poorest households.** That is where the gap is widest.
+2. **Go after the barriers in the second chart.** Distance, insurance and schooling are where the data points.
+3. **Give the five lowest counties extra attention.** Their mothers fall behind even when everything else is equal.
+
+::: {.callout-warning}
+## A fair warning
+This is survey data, so it shows patterns and cannot prove cause. Insured
+mothers attend more often, but we cannot say insurance is the reason. And
+because the results come from a sample of women, every number carries some
+room for error.
+:::
