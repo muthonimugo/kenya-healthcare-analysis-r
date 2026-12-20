@@ -24,8 +24,8 @@ high_pct <- round(highest$anc4plus * 100)
 gap <- high_pct - low_pct
 
 top <- res$or_df |>
-  filter(!str_detect(label,"wealth"))|>
-  mutate(strength = abs(log(or))) |>
+  filter(!str_detect(label,regex("wealth",ignore_case=TRUE)))|>
+  mutate(strength = abs(log(or)))|>
   slice_max(strength, n = 1)
 top_times <- round(if_else(top$or >= 1, top$or, 1 / top$or), 1)
 top_dir   <- if_else(top$or >= 1, "more likely", "less likely")
