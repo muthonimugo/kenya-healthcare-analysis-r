@@ -1,0 +1,689 @@
+---
+title: "R Notebook"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r}
+
+# =====================================================================
+
+# ---- 1. PACKAGES ----------------------------------------------------
+library(tidymodels)   # modelling toolkit: split, recipe, tune, metrics
+library(rstanarm)     #prior single-level Bayesian logistic fit 
+library(brms)         # multilevel Bayesian logistic regression  
+library(tidyverse)    # dplyr, ggplot2, stringr, lubridate (floor_date)
+conflicted::conflicts_prefer(dplyr::filter)   # if two packages have filter(), use dplyr's
+library(MASS)         # needed for glm.nb() in the time series section
+# CHECK: MASS also has a select() that masks dplyr::select(). That is why the
+# random forest section writes dplyr::select() in full. Do the same everywhere.
+library(sandwich)     # NeweyWest(): standard errors that allow for correlated months
+library(lmtest)       # coeftest(): z-tests using those standard errors
+library(readxl)       # read_excel()
+
+# ---- 2. READ THE FOUR FILES -----------------------------------------
+# na="" means only EMPTY cells become NA. Text such as "NA" or "see comment"
+# stays as text.
+# CHECK: these paths point to Downloads and ~/patients record. If a file moves,
+# the line breaks. Inside an RStudio project, keep files in a data/ folder and
+# use relative paths such as "data/patient.xlsx".
+patients<-read_excel("C:/Users/PC/Downloads/patient.xlsx",na="")
+visits<-read_excel("~/patients record/visits.xlsx",na="")
+facilities<-read_excel("C:/Users/PC/Downloads/facilities.xlsx",na="")
+labs<-read_excel("~/patients record/labs.xlsx",na="")
+# View() opens a table in a tab. Fine in the console, but it does not work when
+# knitting a notebook, so comment these four lines out in an .Rmd.
+View(patients)
+View(visits)
+View(facilities)
+View(labs)
+```
+```{r}
+# ---- 3. FIRST LOOK AT EACH TABLE -------------------------------------
+#No of rows and columns
+# dim() gives rows then columns; lapply() repeats it for each table in the list
+lapply(list(patients=patients,visits=visits,labs=labs,facilities=facilities),dim)
+# result is text, not numbers: some lab results are words, so convert with
+# as.numeric() before doing any maths
+class(labs$result)
+#is visit_id unique
+nrow(visits)
+n_distinct(visits$visit_id)
+# distinct() with no columns removes rows that are identical in EVERY column
+visits<-visits|>distinct()
+nrow(visits)
+
+# TRUE means each visit_id now appears once
+n_distinct(visits$visit_id)==nrow(visits)
+#conclusion visits has 3025 rows but 3000 distinct values .
+#25 rows are duplicates and removing them with distinct()makes them unique
+```
+
+
+```{r}
+# ---- 4. CHECK AND CLEAN THE PATIENT TABLE -----------------------------
+#ensure the recoding matches your data
+# table() with useNA="ifany" shows every spelling, including blanks
+table(patients$sex,useNA="ifany")
+table(patients$insurance,useNA="ifany")
+sort(unique(patients$county))
+#Measure the missigness
+# colSums(is.na()) counts blanks per column; colMeans gives the share, x100 = percent
+colSums(is.na(patients))
+round(colMeans(is.na(patients))*100,2)
+
+#Standardise the text(spaces,capitals,spelling) to avoid extra discinct values
+#Anything not recognized becomes NA instead of a wrong value
+# counts women whose sex is spelled exactly "female" or "Male": a quick look at how messy sex is
+sum(patients$sex%in%c("female","Male"))
+# the counties you accept as valid; anything else becomes NA below
+# CHECK: only 9 counties are listed. A genuine county not on this list would be
+# turned into NA, so confirm the list against sort(unique(patients$county)) above.
+valid_counties<-c("Nairobi","Kakamega","Garissa","Kisumu","Machakos","Mombasa","Nakuru","Turkana","Uasin Gishu")
+patients_clean <- patients %>%
+  mutate(
+    # lowercase and trim spaces so "Male", " male" and "MALE" look the same
+    sex = str_to_lower(str_trim(sex)),
+    # map the variants to two clean labels; anything else (TRUE) becomes NA
+    sex = case_when(
+      sex %in% c("m", "male")   ~ "Male",
+      sex %in% c("f", "female") ~ "Female",
+      TRUE                      ~ NA_character_
+    ),
+    # str_to_title: "KIAMBU" and "kiambu" both become "Kiambu"
+    county    = str_to_title(str_trim(county)),
+    insurance = str_trim(insurance)
+  )
+#Check if the standardising worked
+table(patients_clean$sex, useNA = "ifany")
+      table(patients_clean$insurance, useNA = "ifany")
+      # number of different counties left (NA not counted)
+      n_distinct(patients_clean$county, na.rm = TRUE)   
+#find county values that still dont match
+      # keeps counties not on the valid list (or missing), counted from most to least common
+      patients_clean %>%
+        filter(!county %in% valid_counties | is.na(county)) %>%
+        count(county, sort = TRUE)
+#fix the typos
+      patients_clean <- patients_clean %>%
+        mutate(
+          county = recode(county, "Nairobbi" = "Nairobi"),   # "wrong" = "right"
+          # anything still not on the valid list becomes NA
+          county = if_else(county %in% valid_counties, county, NA_character_)
+        )
+#What to do with the remaining NAs
+      patients_clean <- patients_clean %>%
+        mutate(
+          # blank insurance gets its own label so these patients are not lost in models
+          insurance = replace_na(insurance, "Unknown"),
+          # factor() makes sex a category; Female is listed first so it is the reference group
+          sex       = factor(sex, levels = c("Female", "Male")),
+          county    = factor(county)
+        ) %>%
+        # a patient without an ID cannot be linked to visits, so drop the row
+        drop_na(patient_id)
+#check the missingness after cleaning
+colSums(is.na(patients_clean))
+round(colMeans(is.na(patients_clean)) * 100, 2)
+```
+
+
+```{r}
+# ---- 5. HOW THE TABLES LINK -----------------------------------------
+#which tables are linked and how
+names(patients);names(visits);names(labs);names(facilities);
+# anti_join() keeps rows with NO match in the other table.
+# Each of these should return zero rows if the keys link cleanly.
+anti_join(visits,patients,by="patient_id")
+
+# CHECK: if this returns rows, facility IDs do not match between the files
+# (for example F1 to F8 in visits versus H01 to H10 in facilities). Every join
+# on facility_id below would then lose those visits.
+anti_join(visits,facilities,by="facility_id")
+anti_join(labs,visits,by="visit_id")
+```
+
+
+```{r}
+# ---- 6. COUNTING QUESTIONS ------------------------------------------
+#clinical threshholds
+#visits at level 5 and 6 facilities
+# inner_join keeps only visits whose facility is found in facilities
+visits|>
+inner_join(facilities,by="facility_id")|>
+  filter(level%in%c(5,6))|>
+nrow()
+#visits with malaria diagnosis that ended in died
+# B50.0 and B50.9 are the two malaria ICD-10 codes in this data
+# filter() drops rows where outcome is NA, so missing outcomes are not counted
+visits|>
+  filter(diagnosis_code%in%c("B50.9","B50.0"),outcome=="Died")|>count(diagnosis_code)
+#patients with SHA insurance who live in Turkana and Garissa
+#cleaning the data to avoid duplicates
+# works on the raw patients table: tolower+trimws makes "TURKANA " match "turkana"
+patients|>
+  mutate(county_clean=case_when(tolower(trimws(county))=="turkana"~"Turkana",
+tolower(trimws(county))=="garissa"~"Garissa", TRUE~county))|>
+  filter(insurance=="SHA",county_clean%in%c("Turkana","Garissa"))|>
+  count(county_clean)
+#visits where outcome is missing
+visits|>
+filter(is.na(outcome))|>
+  nrow()
+#visits for hypertension(I10)or diabetes(E11.9)that were admitted and lasted more than 7 days
+# rows with a blank days_in_care are dropped by the >7 test, which is why the next block checks them
+visits|>
+  filter(diagnosis_code%in%c("I10","E11.9"),outcome=="Admitted",days_in_care>7)|>nrow()
+  #How many missing days_in_care
+visits|>
+  filter(diagnosis_code%in%c("I10","E11.9"),outcome=="Admitted")|>
+summarise(Admitted=n(),
+          missing_days=sum(is.na(days_in_care)))
+#Report 124 admitted 3 have missing days_in_care
+#female patients between 18-49 in Nairobi county
+# builds clean sex and county labels on the fly, then counts the matches
+patients|>
+  mutate(sex_clean=case_when(tolower(trimws(sex))%in%c("female","f")~"F",
+                             tolower(trimws(sex))%in%c("male","m")~"M",TRUE~NA_character_),
+         county_clean=case_when(tolower(trimws(county))=="nairobi"~"Nairobi",TRUE~county))|>
+  filter(sex_clean=="F",between(age,18,49),county_clean=="Nairobi")|>
+  nrow()
+#patients with no insurance or paying cash,aged 65 and over
+
+patients|>
+filter(is.na(insurance)|insurance=="cash",between(age,65,120))|>
+  nrow()
+```
+
+
+```{r}
+# ---- 7. VISIT DATES ---------------------------------------------------
+#visits between april-june 2025
+# split each date at "/" and count how many have the first part above 12 (so it must be the day),
+# the second part above 12 (so it must be the day), or both parts 12 or below (ambiguous)
+parts<-strsplit(as.character(visits$visit_date),"/")
+a<-as.integer(sapply(parts,'[',1))
+b<-as.integer(sapply(parts,'[',2))
+sum(a>12,na.rm=TRUE)
+sum(b>12,na.rm=TRUE)
+sum(a<=12&b<=12,na.rm=TRUE)
+# coalesce() takes the first format that works: month/day/year, then day/month/year,
+# then an Excel serial number. Ambiguous dates (both parts 12 or below) are read month-first.
+visits<-visits|>
+  mutate(visit_dt=coalesce(as.Date(as.character(visit_date),format="%m/%d/%Y"),
+                          as.Date(as.character(visit_date),format="%d/%m/%Y"),
+                          as.Date(suppressWarnings(as.numeric(as.character(visit_date))),
+                           origin="1899-12-30")))
+
+# should be 0 if every date was read
+sum(is.na(visits$visit_dt))
+visits_apr_jun<-visits|>
+  filter(
+    visit_dt>=as.Date("2025-04-01"),
+         visit_dt<=as.Date("2025-06-30"))
+           nrow(visits_apr_jun)
+
+# must say "Date"
+class(visits$visit_dt)
+#visits that are not discharged and not missing an outcome
+# use  filter(outcome!="Discharged")  (NA rows drop out). If you mean "not discharged OR
+# missing", use  filter(outcome!="Discharged"|is.na(outcome)).
+visits|>
+filter(!outcome=="Discharged"|is.na("outcome"))|> nrow()
+```
+
+
+```{r}
+# ---- 8. LAB RESULTS ---------------------------------------------------
+#glcose results where unit is missing
+# as.numeric() on text like "see comment" gives NA; suppressWarnings hides the warning
+glucose<-labs|>
+  filter(test=="Glucose")|>
+  mutate(result_num=suppressWarnings(as.numeric(result)))
+
+# line may count only the missing units. Use  tolower(unit)=="mg/dl"  to be safe.
+glucose|>
+  filter(unit=="mg/dl"|is.na(unit))|>
+  nrow()
+# unlabelled values above 20 are probably mg/dL (mmol/L values rarely exceed 20)
+glucose|>
+  filter(is.na(unit),result_num>20)|>
+  glimpse()
+#CD4 below 200
+# censored = results written like "<50" (below the detection limit)
+cd4<-labs|>
+  filter(test=="CD4")|>
+  mutate(result_num=suppressWarnings(as.numeric(result)),
+censored=grepl("^<",result))
+# counts numeric results under 200 plus the censored ones (also below the limit)
+cd4|>
+  filter(result_num<200|censored)|>
+  nrow()
+#HbA1c results above 8.0
+#finding the diabetes patients whose blood sugar control is poor
+hbA1c<-labs|>
+  filter(test=="HbA1c")
+# keep only rows that turned into real numbers
+hba1c_num<-hbA1c|>
+  mutate(result_num=suppressWarnings(as.numeric(result)))|>
+  filter(!is.na(result_num))
+# 8.0 is your cut-off for poor control; confirm it matches your programme's guideline
+poor_control<-hba1c_num|>
+  filter(result_num>8.0)
+nrow(poor_control)
+```
+
+
+```{r}
+# ---- 9. COUNTS, PERCENTAGES AND RATES BY FACILITY -----------------------
+#count and percentages
+# vd = visits joined to facility details (left_join keeps every visit)
+vd<-visits|>distinct()|>left_join(facilities,by="facility_id")
+# n = visits per facility; percent = its share of all visits
+vd|>count(facility_name)|>mutate(percent=round(100*n/sum(n),1))|>arrange(desc(n))
+ #distribtion of outcomes
+ # missing outcomes are labelled so they show as their own row
+vd|>
+  mutate(outcome=ifelse(is.na(outcome),"missing",outcome))|>
+  count(outcome)|>mutate(percent=round(100*n/sum(n),1))|>arrange(desc(n))
+#rates and denominators
+# pct_died divides by visits WITH an outcome, not all visits: the denominator matters
+vd|>
+  group_by(facility_name)|>
+  summarise(visits=n(),
+            with_outcome=sum(!is.na(outcome)),
+            died=sum(outcome=="Died",na.rm=TRUE),
+            pct_died=round(100*died/with_outcome,1))|>
+  arrange(desc(pct_died))
+#compare the death percentages by facility level
+# To compare levels, group_by(level) (the level column comes from facilities).
+# excl_missing divides by visits with an outcome; incl_missing divides by all visits
+vd|>
+  group_by(level)|>
+  summarise(visits=n(),
+            with_outcome=sum(!is.na(outcome)),
+            died=sum(outcome=="Died",na.rm=TRUE),
+            excl_missing=round(100*died/with_outcome,1),
+            incl_missing=round(100*died/visits,1))
+#patients with malaria diagnosis that were admitted
+# CHECK: the name malaria_table is used again further down (RDT section) and will be overwritten.
+malaria_table<-vd|>
+  filter(diagnosis_code%in%c("B50.9","B50.0"))|>
+  summarise(malaria=n(),with_outcome=sum(!is.na(outcome)),
+            admitted=sum(outcome=="Admitted",na.rm=TRUE),
+            pct=round(100*admitted/with_outcome,1))
+#120 admitted out of 591 visits with an outcome.pct is 20.3
+#mean,median,minimum,maximum and the number of missing values for days_in_care
+# na.rm=TRUE tells each function to ignore blanks
+vd|>
+  group_by(diagnosis_code)|>
+  summarise(missing=sum(is.na(days_in_care)),
+            mean=mean(days_in_care,na.rm=TRUE),
+            median=median(days_in_care,na.rm=TRUE),
+            min=min(days_in_care,na.rm = TRUE),
+            max=max(days_in_care,na.rm=TRUE)
+            )
+#do the mean and median differ
+# a big gap between mean and median means the stays are skewed by a few long ones
+vd|>
+  group_by(diagnosis_code)|>
+  summarise(mean=mean(days_in_care,na.rm=TRUE),
+            median=median(days_in_care,na.rm=TRUE),
+            gap=abs(mean-median))|>
+  arrange(desc(gap))
+#For haemoglobin results,find the mean ,median,25th and 75th percentiles
+hb<-labs|>
+  filter(test=="Haemoglobin")|>
+  mutate(x=suppressWarnings(as.numeric(result)))
+mean(hb$x,na.rm=TRUE)
+median(hb$x,na.rm=TRUE)
+# the middle half of values lies between these two numbers
+quantile(hb$x,c(.25,.75),na.rm=TRUE)
+# results that were not numbers
+sum(is.na(hb$x))
+#Report the mean glucose result for each unit
+# unit2 labels missing units as "missing" so they appear as a group
+gl_rows<-labs|>
+  filter(test=="Glucose")|>
+  mutate(x=suppressWarnings(as.numeric(result)),
+         unit2=ifelse(is.na(unit),"missing",unit))
+  gl<-gl_rows|>
+    group_by(unit2)|>
+    summarise(result=n(),
+              numeric=sum(!is.na(x)),
+              mean=mean(x,na.rm=TRUE))
+  # convert everything to mmol/L: mg/dL divided by 18 is mmol/L; rows with no unit stay NA
+  gl_rows<-gl_rows|>
+    mutate(o=tolower(trimws(unit2)),
+      x_mmol=case_when(grepl("mmol",o)~x,
+                            grepl("mg",o)~x/18,
+                            TRUE~NA_real_))
+  # overall mean in one unit; unlabelled rows are excluded, so it is a mean of labelled results only
+  mean(gl_rows$x_mmol,na.rm=TRUE)
+```
+
+
+```{r}
+# ---- 10. PATIENT PROFILE ---------------------------------------------
+ #percentages of patients with each type of insurance
+ p<- patients|>
+    mutate(ins=ifelse(is.na(insurance),"missing",insurance))|>
+    count(ins)|>mutate(percent=round(100*n/sum(n),1))|>
+    arrange(desc(n))
+ #age distribution of patients
+ nrow(patients)
+ class(patients$age)
+ summary(patients$age)
+ # impossible ages (below 0 or above 120)
+ patients|>
+   filter(age<0|age>120)
+ # lv sets the display order of the age groups
+ lv<-c("0-4","5-17","18-49","50-64","65+","invalid","missing")
+# age<=18 puts an 18-year-old in "5-17", age<=50 puts a 50-year-old in "18-49" and
+# age<=65 puts a 65-year-old in "50-64". Use age<5, age<18, age<50 and age<65 to match.
+# CHECK: the invalid cut-off here is 120, but the random forest section uses 110.
+distribution_age<-patients|>
+  mutate(age=suppressWarnings(as.numeric(age)),
+    group=case_when(is.na(age)~"missing",
+                         age<0|age>120~"invalid",
+                         age<=5~"0-4",
+                         age<=18~"5-17",
+                         age<=50~"18-49",
+                         age<=65~"50-64",
+                         TRUE~"65+"),
+group=factor(group,levels=lv))|>
+
+  # .drop=FALSE keeps groups with zero patients in the table
+  count(group,.drop=FALSE)|>
+  # percent_all includes invalid and missing; percent_valid uses only valid ages
+  mutate(percent_all=round(100*n/sum(n),1),
+percent_valid=ifelse(group%in%c("invalid","missing"),NA,
+                     round(100*n/sum(n[!group%in%c("invalid","missing")]),1)))
+View(distribution_age)
+#sex distribution after standardising
+patients|>
+  mutate(sex_clean=case_when(tolower(trimws(sex))%in%c("f","female")~"F",
+                             tolower(trimws(sex))%in%c("m","male")~"M" ,
+                                     TRUE~"Missing"))|>
+
+                               count(sex_clean)|>
+mutate(percent=round(100*n/sum(n),1))  
+```
+
+
+```{r}
+# ---- 11. DATA QUALITY SUMMARIES ---------------------------------------
+#Quality of the data itself
+#for each columns sex,age,insurance,outcome and days-in-care,report the number and percentage of missing values
+# a small function: for one column of one table, returns the number and percent missing.
+# deparse(substitute(data)) picks up the table's name for the label.
+miss<-function(data,column,table_name=deparse(substitute(data))){
+  col_vec<-data[[column]]
+  data.frame(column=column,table=table_name,
+             missing=sum(is.na(col_vec)),total=length(col_vec),pct_missing=round(100*mean(is.na(col_vec)),1),stringsAsFactors=FALSE)}
+# rbind stacks the five one-row results into one table
+missing_summary<-rbind(
+miss(patients, "sex"),
+      miss(patients,"age"),
+      miss(patients,"insurance"),
+      miss(visits,"outcome","visits"),
+      miss(visits,"days_in_care","visits"))
+missing_summary
+#Report the percentage of visits with a missing outcome for each facility
+missing_outcomes_each_facility<-vd|>
+  group_by(facility_name)|>
+  summarise(visits=n(),missing=sum(is.na(outcome)),
+            pct=round(100*missing/visits,1))|>
+  arrange(desc(pct))
+#Build one table of data quality indicators(duplicate visits,invalid ages,missing outcomes,text lab results,unlabelled glucose unit)
+#with count and percentage for each
+# num = lab result as a number; non = TRUE where the result is text; mal = TRUE for malaria RDT rows
+quality<-labs|>
+  mutate(num=suppressWarnings(as.numeric(result)))
+non<-is.na(quality$num)
+mal<-quality$test=="Malaria RDT"
+# CHECK: the first count (duplicate visits) subtracts rows AFTER duplicates were already
+# removed near the top (visits<-visits|>distinct()), so it will print 0. To count the
+# original 25, use the row count from before distinct() (3025 minus 3000).
+quality_data<-data.frame(
+  indicator=c("duplicate visits","Invalid ages","Missing outcomes","Text lab results"," of which not malaria RDT","Glucose with no unit"),
+  count=c(nrow(visits)-nrow(vd),
+          sum(patients$age<0|patients$age>120,na.rm=TRUE),
+          sum(is.na(vd$outcome)),
+          sum(non),sum(non&!mal),
+          sum(is.na(labs$unit[labs$test=="Glucose"]))),
+  out_of=c(nrow(visits),nrow(patients),nrow(vd),
+           nrow(quality),sum(!mal),sum(labs$test=="Glucose")))
+# percentage = count divided by the number it is out of
+quality_data$pct<-round(100*quality_data$count/quality_data$out_of,1)
+quality_data
+```
+
+
+```{r}
+# ---- 12. CHARTS ---------------------------------------------------------
+  #charts
+#bar chart ordered from highest to lowest, coloured by facility level, with a dashed line at the overall rate.
+vd <- visits |>
+  distinct(visit_id, .keep_all = TRUE) |>             
+  left_join(facilities, by = "facility_id")           
+sum(is.na(vd$facility_name))
+adv <- vd |>
+  # visits with a known outcome only
+  dplyr::filter(!is.na(outcome)) |>
+  # one group per facility
+  group_by(facility_name, level) |>                   
+  summarise(n = n(),
+            adverse = sum(outcome %in% c("Died", "Referred")),  
+            pct = 100 * adverse / n,                  
+            .groups = "drop")
+overall <- 100 * sum(adv$adverse) / sum(adv$n)
+# reorder() sorts the bars by their value
+ggplot(adv, aes(x = reorder(facility_name, pct),     
+                y = pct,
+                fill = factor(level))) +              
+  geom_col() +
+  geom_hline(yintercept = overall, linetype = "dashed") +   
+  geom_text(aes(label = paste0(round(pct, 1), "% (n=", n, ")")),  
+            hjust = -0.05, size = 3.3) + coord_flip()+              
+  scale_y_continuous(limits = c(0, max(adv$pct) * 1.3)) +   
+  labs(title = "Adverse outcomes were more in level 2 than 6",
+       subtitle = paste0("Dashed line = overall rate of ", round(overall, 1), "%"),
+       x = NULL, y = "% of visits ending in death or referral",
+       fill = "Facility level",
+       caption = "Visits with a known outcome only") +
+  theme_minimal(base_size = 12)
+```
+
+
+```{r}
+# ---- 13. MALARIA RDT VERSUS CLINICAL DIAGNOSIS ---------------------------
+#Is malaria RDT positivity different between clinically diagnosed malaria and other visits?
+# keep only the malaria rapid test rows; pos is TRUE when the result is "Positive"
+# CHECK: any result that is not exactly "Positive" (for example the text "see comment")
+# becomes FALSE and is counted as Negative. Filter to results that are "Positive" or
+# "Negative" first if you want true negatives only.
+rdt <- labs[labs[["test"]] == "Malaria RDT", ]
+rdt$pos <- rdt[["result"]] == "Positive"
+# drop visits with no diagnosis or the text "see comment"
+visits_dx <- visits[
+  !is.na(visits[["diagnosis_code"]]) &
+    visits[["diagnosis_code"]] != "see comment",
+]
+# TRUE when the diagnosis is one of the two malaria codes
+visits_dx$malaria_dx <-
+  visits_dx[["diagnosis_code"]] %in% c("B50.0", "B50.9")
+
+# Join visit diagnoses to RDT results using visit_id
+# merge() keeps only visits that have an RDT result
+dat <- merge(
+  visits_dx,
+  rdt[, c("visit_id", "pos")],
+  by = "visit_id"
+)
+# 2 x 2 table: diagnosis group (rows) against RDT result (columns)
+# CHECK: this overwrites the earlier malaria_table (the admitted summary)
+malaria_table <- table(
+  diagnosis = factor(
+    dat[["malaria_dx"]],
+    levels = c(TRUE, FALSE),
+    labels = c("B50.0/B50.9", "Other diagnoses")
+  ),
+  RDT = factor(
+    dat[["pos"]],
+    levels = c(FALSE, TRUE),
+    labels = c("Negative", "Positive")
+  )
+)
+# prop.test compares two proportions: the share RDT-positive in each diagnosis group.
+# H0: the share is the same in both groups. p below 0.05 would mean they differ.
+prop.test(
+  x = malaria_table[, "Positive"],
+  n = rowSums(malaria_table)
+)$p.value
+#conclusion fail to reject the null hypothesis; there isn’t sufficient evidence that RDT positivity differs between the groups.
+```
+
+
+```{r}
+# ---- 14. TIME SERIES AROUND THE SHA CHANGE (OCT 2024) ---------------------
+#Time series
+# rebuild visits with one row per visit_id and a clean date column
+# (this version uses two date formats; the earlier one also had an Excel-serial fallback)
+visits <- visits |>
+  distinct(visit_id, .keep_all = TRUE) |>
+  mutate(visit_dt = coalesce(
+    as.Date(as.character(visit_date), format = "%m/%d/%Y"),
+    as.Date(as.character(visit_date), format = "%d/%m/%Y")))
+class(visits$visit_dt)
+head(visits$visit_dt)
+sum(is.na(visits$visit_dt))
+# one row per month: n = visits that month
+# t = month number 1 to 24; post = 1 from October 2024 (SHA starts)
+# t_post = months since SHA began (0 in Oct 2024, 1 in Nov, ...)
+monthly <- visits |>
+  mutate(m = floor_date(visit_dt, "month")) |>
+  count(m, name = "n") |>
+  mutate(t = row_number(),
+         post = as.integer(m >= as.Date("2024-10-01")),
+         t_post = (t - 10) * post)
+
+# should be 24 months
+nrow(monthly)
+# negative binomial model for counts: t = trend before SHA, post = immediate jump,
+# t_post = change in slope after SHA. exp(coefficient) is a rate ratio.
+m_its <- glm(n ~ t + post + t_post,family = quasipoisson(), data = monthly)
+summary(m_its)
+# autocorrelation of residuals: bars outside the dashed band mean neighbouring months are linked
+acf(residuals(m_its, type = "pearson"))
+# the same coefficients with standard errors that allow for correlated months (Newey-West)
+coeftest(m_its, vcov = NeweyWest(m_its, lag = 3, prewhite = FALSE))
+# counterfactual: switch off the SHA terms to predict what the old trend would have given
+cf <- monthly |> filter(post == 1) |> mutate(post = 0, t_post = 0)
+monthly$fit  <- predict(m_its, newdata = monthly, type = "response")
+cf$counter   <- predict(m_its, newdata = cf, type = "response")
+# average ratio of fitted visits to the no-SHA prediction after October 2024
+# (above 1 = more visits than the old trend, below 1 = fewer)
+mean(monthly$fit[which(monthly$post == 1)] / cf$counter, na.rm = TRUE)
+
+
+```
+
+
+```{r}
+# ---- 15. RANDOM FOREST: PREDICT DEATH OR REFERRAL ---------------------------
+#random forest
+ set.seed(2026)   # makes the split and the forest repeatable
+library(tidyverse); library(tidymodels)
+conflicted::conflicts_prefer(dplyr::select)
+conflicted::conflicts_prefer(dplyr::filter)
+# ml = one row per visit with a known outcome, plus patient age, sex and insurance
+# adverse = "adverse" if the visit ended in death or referral, else "ok"
+# (adverse is listed first so it is treated as the event being predicted)
+ml <- visits |>
+  left_join(patients |>dplyr:: select(patient_id, age, sex, insurance), by = "patient_id") |>
+  dplyr::filter(!is.na(outcome)) |>
+  mutate(adverse = factor(if_else(outcome %in% c("Died", "Referred"), "adverse", "ok"),
+                          levels = c("adverse", "ok")),
+         # impossible ages (below 0 or above 110) become missing
+         age = if_else(age < 0 | age > 110, NA_real_, age),
+         sex = factor(case_when(str_to_lower(sex) %in% c("m", "male") ~ "M",
+                               str_to_lower(sex) %in% c("f", "female") ~ "F", TRUE ~ "Unknown")),
+         insurance = factor(replace_na(as.character(insurance), "Unknown")),
+         across(c(diagnosis_code, facility_id), factor)) |>
+  dplyr:: select(adverse, age, sex, insurance, diagnosis_code, days_in_care, facility_id)
+
+# 75% of visits to train the model, 25% kept aside to test it; strata keeps the same
+# share of adverse outcomes in both parts
+spl <- initial_split(ml, prop = 0.75, strata = adverse)
+tr <- training(spl); te <- testing(spl)
+# recipe: predict adverse from every other column; fill missing age and days_in_care
+# with the median (learned from the training data only)
+rec <- recipe(adverse ~ ., data = tr) |>
+  step_impute_median(age, days_in_care)
+# random forest of 500 trees; mtry (predictors tried per split) and min_n (smallest leaf)
+# are marked tune() = find the best values
+rf <- rand_forest(trees = 500, mtry = tune(), min_n = tune()) |>
+  set_engine("ranger", importance = "permutation") |>
+  set_mode("classification")
+# bundle the recipe and the model so they always travel together
+wf <- workflow() |> add_recipe(rec) |> add_model(rf)
+# 5-fold cross-validation on the training data
+folds <- vfold_cv(tr, v = 5, strata = adverse)
+# try 10 settings, each scored on the held-out folds by AUC (roc_auc)
+tuned <- tune_grid(wf, resamples = folds, grid = 10, metrics = metric_set(roc_auc))
+show_best(tuned, metric = "roc_auc")
+# pick the best setting, train on the full training set once, and score on the test set once
+best <- select_best(tuned, metric = "roc_auc")
+final <- finalize_workflow(wf, best) |> last_fit(spl)
+# test accuracy and AUC (0.5 = coin toss, 1 = perfect)
+collect_metrics(final)
+# which predictors the forest relied on most (permutation importance)
+final |> extract_fit_engine() |> pluck("variable.importance") |> sort(decreasing = TRUE)
+# accuracy you would get by saying "ok" for every visit: the baseline to beat
+mean(te$adverse == "ok")
+```
+
+
+```{r}
+# --16.Multilevel Bayesian logistic regression  on known visits testing between-facility death variation ---------------------------------------------------------------------------------
+patient_died <- vd |>
+  group_by(patient_id) |>
+  summarise(
+    died = as.integer(any(outcome == "Died", na.rm = TRUE)),
+    .groups = "drop"
+  )
+
+bd <- patients_clean |>
+  left_join(patient_died, by = "patient_id") |>
+  mutate(
+    died = coalesce(died, 0L),
+    age10 = age / 10
+  ) |>
+  drop_na(died, age10, sex, insurance)
+fit1 <- stan_glm(
+  died ~ age10 + sex + insurance,                   
+  data =bd,
+  # yes/no outcome, so logistic regression
+  family = binomial, 
+  #prior for each effect: probably small, centred on 0 (odds ratios mostly between 0.14 and 7)
+  prior = normal(0, 1, autoscale = FALSE),
+  #prior for baseline risk: log-odds near -3, about 5%
+  prior_intercept = normal(-3, 2, autoscale = FALSE),
+  #four independent explorers of the posterior 
+  chains = 4,
+  # 2000 steps each; the first half is warm-up and is discarded
+  iter = 2000,                                       
+  seed = 1)  
+# check Rhat and n_eff here
+summary(fit1) 
+# 95% credible intervals; exp() turns log-odds into odds ratios
+exp(posterior_interval(fit1, prob = 0.95))
+# share of posterior draws where older age RAISES risk = probability it does
+mean(as.matrix(fit1)[, "age10"] > 0)                
+pp_check(fit1)
+```
+
+
+```{r}
