@@ -1,0 +1,150 @@
+---
+title: "Post_partum_haemorrhage"
+subtitle: "Which mothers are more likely to have postpartum haemorrhage?"
+author: "Maureen Mugo"
+format:
+  html:
+    theme: cosmo
+    embed-resources: true
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+library(tidyverse)
+library(gganimate)
+library(gifski)
+
+pph <- read.csv("~/MNCH_Maternal_Health_Kenya(1).csv") |>
+  mutate(mode_of_delivery = fct_relevel(factor(mode_of_delivery), "Vaginal"),
+         bw_kg = birth_weight_g / 1000,
+         parity4 = as.integer(parity >= 4))
+
+# Model
+terms <- c("age", "parity", "anaemia_at_booking", "multiple_pregnancy",
+           "induced_labour", "mode_of_delivery", "bw_kg",
+           "oxytocin_within_1min", "referred_in")
+m_pph <- glm(reformulate(terms, "pph"), family = binomial, data = pph)
+
+# Readable odds ratio table
+ci <- exp(confint(m_pph))
+results <- tibble(term = names(coef(m_pph)),
+                  or = exp(coef(m_pph)),
+                  low = ci[, 1], high = ci[, 2]) |>
+  filter(term != "(Intercept)") |>
+  mutate(Factor = recode(term,
+           age = "Age (per year)",
+           parity = "Parity (per birth)",
+           anaemia_at_booking = "Anaemia at booking",
+           multiple_pregnancy = "Multiple pregnancy",
+           induced_labour = "Induced labour",
+           bw_kg = "Birth weight (per kg)",
+           oxytocin_within_1min = "Oxytocin within 1 minute",
+           referred_in = "Referred in"),
+         Factor = sub("^mode_of_delivery", "Delivery: ", Factor))
+
+say <- function(x) if (length(x) == 0) "none" else paste(x, collapse = ", ")
+higher <- say(results$Factor[results$low > 1])
+lower  <- say(results$Factor[results$high < 1])
+
+pph$p <- predict(m_pph, type = "response")
+auc <- function(y, p) {
+  r <- rank(p)
+  n1 <- sum(y == 1)
+  n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+dir.create("outputs", showWarnings = FALSE)
+```
+
+Heavy bleeding after childbirth can become an emergency within minutes. Knowing which mothers are at higher risk helps a team prepare before it happens.
+
+We looked at **`r format(nrow(pph), big.mark = ",")` deliveries in `r n_distinct(pph$county)` counties**. Out of every 100, about **`r round(100 * mean(pph$pph))`** had postpartum haemorrhage.
+
+::: callout-note
+## In short
+
+- **PPH rate:** `r round(100 * mean(pph$pph), 1)`% of deliveries.
+- **Linked with higher odds:** `r higher`.
+- **Linked with lower odds:** `r lower`.
+- Any mother can bleed, so every delivery needs a team that is ready.
+:::
+
+## Who is more at risk?
+
+A dot to the right of the dashed line means higher odds of PPH, and to the left means lower odds. If its bar crosses the line, the evidence is uncertain.
+
+```{r}
+ggplot(results, aes(or, reorder(Factor, or))) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_errorbar(aes(xmin = low, xmax = high), width = 0.2, orientation = "y") +
+  geom_point(size = 3, colour = "firebrick") +
+  scale_x_log10() +
+  labs(x = "Odds ratio", y = NULL) +
+  theme_minimal(base_size = 13)
+```
+
+```{r}
+results |>
+  transmute(Factor, `Odds ratio` = round(or, 2),
+            `95% CI` = paste(round(low, 2), "to", round(high, 2))) |>
+  knitr::kable()
+```
+
+## How well can we predict it?
+
+The model's AUC is **`r round(auc(pph$pph, pph$p), 2)`**, where 0.5 is no better than chance and 1 is perfect.
+
+```{r}
+steps <- map_dfr(seq_along(terms), function(k) {
+  m <- glm(reformulate(terms[1:k], "pph"), family = binomial, data = pph)
+  tibble(step = k, added = terms[k],
+         auc = auc(pph$pph, predict(m, type = "response")))
+})
+
+p_auc <- ggplot(steps, aes(step, auc)) +
+  geom_line(colour = "steelblue", linewidth = 1) +
+  geom_point(size = 3) +
+  geom_text(aes(label = added), vjust = -1, hjust = 0, size = 3.5) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", colour = "grey50") +
+  scale_x_continuous(breaks = steps$step, limits = c(1, length(terms) + 2)) +
+  coord_cartesian(ylim = c(0.45, 0.8)) +
+  labs(x = "Number of factors in the model", y = "AUC") +
+  transition_reveal(step)
+
+anim_save("outputs/pph_auc_build.gif",
+          animate(p_auc, nframes = 80, fps = 10, width = 800, height = 500,
+                  units = "px", res = 96, renderer = gifski_renderer()))
+knitr::include_graphics("outputs/pph_auc_build.gif")
+```
+
+## Do predicted risks match what happened?
+
+Each dot is a group of mothers. The closer it is to the dashed line, the better the prediction.
+
+```{r}
+cal <- pph |>
+  mutate(bin = ntile(p, 10)) |>
+  group_by(bin) |>
+  summarise(predicted = mean(p), observed = mean(pph))
+
+p_cal <- ggplot(cal, aes(predicted, observed)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  geom_point(size = 4, colour = "firebrick") +
+  geom_text(aes(label = paste("Group", bin)), vjust = -1, size = 3.5) +
+  labs(x = "Predicted risk of PPH", y = "Observed risk of PPH") +
+  transition_reveal(bin) +
+  shadow_mark()
+
+anim_save("outputs/pph_calibration.gif",
+          animate(p_cal, nframes = 60, fps = 10, width = 700, height = 500,
+                  units = "px", res = 96, renderer = gifski_renderer()))
+knitr::include_graphics("outputs/pph_calibration.gif")
+```
+
+## Reading these results with care
+
+These are links, not proof of cause. The model was checked on the same data used to build it, so it will probably do less well with new patients.
