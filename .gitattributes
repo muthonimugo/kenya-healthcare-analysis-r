@@ -1,0 +1,3 @@
+*.html linguist-detectable=false
+*.qmd linguist-language=R
+*.qmd linguist-detectable=true
